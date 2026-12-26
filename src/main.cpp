@@ -26,11 +26,16 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iomanip>
+#include <sstream>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <utility>
 #include <vector>
 
@@ -52,7 +57,7 @@ struct Config {
     int outTopK = 8;
     int outFanout = 256;
     int reflectDegree = 4;
-    float reflectScale = 0.5f;   // 0 disables the entry->out reflex arc
+    float reflectScale = 0.45f;  // 0 disables the entry->out reflex arc
     // Emotion direction zone + fatigue (homeostatic) parameters.
     int emotionZone = 32;         // 0 disables emotion readings and fatigue
     int emotionDirs = 8;
@@ -517,6 +522,252 @@ struct State {
         }
     }
 };
+
+// ---------------------------------------------------------------------------
+// WebUI: optional local read-only HTTP server (127.0.0.1 only, no deps).
+// Enabled only with --webui; default off keeps behaviour byte-identical.
+// ---------------------------------------------------------------------------
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+
+namespace {
+
+struct WebUI {
+    int listenFd = -1;
+    int port = 0;
+    int every = 1;
+    bool paused = false;
+    std::uint64_t lastSampleTick = 0;
+    std::vector<std::string> ring;  // JSON strings, up to 512 entries
+    std::size_t ringCap = 512;
+    std::uint64_t sampleCount = 0;
+
+    ~WebUI() { close(); }
+
+    void close() {
+        if (listenFd >= 0) { ::close(listenFd); listenFd = -1; }
+    }
+
+    bool start(int p) {
+        port = p;
+        listenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (listenFd < 0) return false;
+        int one = 1;
+        ::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<std::uint16_t>(port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 only
+        if (::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(listenFd);
+            listenFd = -1;
+            return false;
+        }
+        if (::listen(listenFd, 16) != 0) {
+            ::close(listenFd);
+            listenFd = -1;
+            return false;
+        }
+        return true;
+    }
+
+    void record(const std::string& json) {
+        if (ring.size() >= ringCap) ring.erase(ring.begin());
+        ring.push_back(json);
+        ++sampleCount;
+    }
+
+    static std::string httpResponse(int code, const char* type, const std::string& body) {
+        std::string r = "HTTP/1.1 " + std::to_string(code) + (code == 200 ? " OK\r\n" : " Not Found\r\n");
+        r += "Content-Type: ";
+        r += type;
+        r += "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        r += body;
+        return r;
+    }
+
+    static void sendAll(int fd, const std::string& data) {
+        std::size_t off = 0;
+        while (off < data.size()) {
+            const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            off += static_cast<std::size_t>(n);
+        }
+    }
+
+    // Poll once; serve all pending connections non-blocking. Returns true if a
+    // pause/resume request was seen (the caller applies it to its own state).
+    void poll(const State& s, const Config& cfg) {
+        if (listenFd < 0) return;
+        for (;;) {
+            pollfd pfd{listenFd, POLLIN, 0};
+            if (::poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) break;
+            const int cfd = ::accept4(listenFd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (cfd < 0) break;
+            handle(cfd, s, cfg);
+            ::close(cfd);
+        }
+    }
+
+    void handle(int fd, const State& s, const Config& cfg) {
+        char buf[2048];
+        std::string req;
+        for (;;) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<std::size_t>(n));
+            if (req.size() > 4096) break;
+            if (req.find("\r\n\r\n") != std::string::npos) break;
+        }
+        if (req.empty()) return;
+        const std::size_t eol = req.find("\r\n");
+        const std::string line = req.substr(0, eol == std::string::npos ? req.size() : eol);
+        // Parse: METHOD SP TARGET SP VERSION
+        const std::size_t sp1 = line.find(' ');
+        const std::size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : line.find(' ', sp1 + 1);
+        if (sp1 == std::string::npos || sp2 == std::string::npos) {
+            sendAll(fd, httpResponse(404, "text/plain", "bad request\n"));
+            return;
+        }
+        const std::string method = line.substr(0, sp1);
+        const std::string target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+        const std::size_t q = target.find('?');
+        const std::string path = target.substr(0, q);
+        const std::string query = (q == std::string::npos) ? "" : target.substr(q + 1);
+
+        if (method == "GET" && path == "/") {
+            sendAll(fd, httpResponse(200, "text/html; charset=utf-8", webuiHtml()));
+            return;
+        }
+        if (method == "GET" && path == "/api/state") {
+            // Optional ?since=N: return only samples with tick > N.
+            std::uint64_t since = 0;
+            bool haveSince = false;
+            std::size_t p = query.find("since=");
+            if (p != std::string::npos) {
+                since = std::strtoull(query.c_str() + p + 6, nullptr, 10);
+                haveSince = true;
+            }
+            std::string body = "[";
+            bool first = true;
+            for (const std::string& j : ring) {
+                if (haveSince) {
+                    // Cheap tick extraction: samples start with {"tick":N,
+                    const std::size_t t = j.find("\"tick\":");
+                    if (t != std::string::npos) {
+                        const std::uint64_t tick = std::strtoull(j.c_str() + t + 7, nullptr, 10);
+                        if (tick <= since) continue;
+                    }
+                }
+                if (!first) body += ",";
+                first = false;
+                body += j;
+            }
+            body += "]";
+            sendAll(fd, httpResponse(200, "application/json", body));
+            return;
+        }
+        if (method == "GET" && path == "/api/meta") {
+            std::string body = "{";
+            body += "\"seed\":" + std::to_string(s.seed);
+            body += ",\"entryCount\":" + std::to_string(cfg.entryCount);
+            body += ",\"innerCount\":" + std::to_string(cfg.innerCount);
+            body += ",\"dim\":" + std::to_string(cfg.dim);
+            body += ",\"outCount\":" + std::to_string(cfg.outCount);
+            body += ",\"outTopK\":" + std::to_string(cfg.outTopK);
+            body += ",\"emotionZone\":" + std::to_string(cfg.emotionZone);
+            body += ",\"emotionDirs\":" + std::to_string(cfg.emotionDirs);
+            body += ",\"ringCap\":" + std::to_string(ringCap);
+            body += ",\"every\":" + std::to_string(every);
+            body += ",\"paused\":" + std::string(paused ? "true" : "false");
+            body += ",\"tick\":" + std::to_string(s.globalTick);
+            body += ",\"tokenCount\":" + std::to_string(s.tokenCount);
+            body += ",\"version\":\"VMIND004\"}";
+            sendAll(fd, httpResponse(200, "application/json", body));
+            return;
+        }
+        if (method == "GET" && path == "/api/unit") {
+            std::size_t p = query.find("id=");
+            if (p == std::string::npos) { sendAll(fd, httpResponse(404, "text/plain", "missing id\n")); return; }
+            const int id = static_cast<int>(std::strtol(query.c_str() + p + 3, nullptr, 10));
+            if (id < 0 || id >= cfg.innerCount) { sendAll(fd, httpResponse(404, "text/plain", "id out of range\n")); return; }
+            const Unit& u = s.inner[static_cast<std::size_t>(id)];
+            std::string body = "{";
+            body += "\"id\":" + std::to_string(id);
+            body += ",\"act\":" + std::to_string(u.act);
+            body += ",\"decay\":" + std::to_string(u.decay);
+            body += ",\"restore\":" + std::to_string(u.restore);
+            body += ",\"v\":[";
+            for (int d = 0; d < cfg.dim; ++d) { if (d) body += ","; body += std::to_string(u.v[static_cast<std::size_t>(d)]); }
+            body += "],\"base\":[";
+            for (int d = 0; d < cfg.dim; ++d) { if (d) body += ","; body += std::to_string(u.base[static_cast<std::size_t>(d)]); }
+            body += "]}";
+            sendAll(fd, httpResponse(200, "application/json", body));
+            return;
+        }
+        if (method == "POST" && (path == "/api/pause" || path == "/api/resume")) {
+            paused = (path == "/api/pause");
+            sendAll(fd, httpResponse(200, "application/json", paused ? "{\"ok\":true,\"paused\":true}" : "{\"ok\":true,\"paused\":false}"));
+            return;
+        }
+        sendAll(fd, httpResponse(404, "text/plain", "not found\n"));
+    }
+
+    static std::string webuiHtml() {
+        return R"HTML(<!doctype html><html><head><meta charset="utf-8"><title>vector_mind</title>
+<style>body{font-family:monospace;background:#111;color:#ddd;margin:16px}
+canvas{background:#1a1a1a;border:1px solid #333}h3{margin:12px 0 4px}
+#topbars div{height:10px;background:#4af;margin:1px 0}</style></head><body>
+<h2>vector_mind live</h2>
+<div id="meta"></div>
+<canvas id="chart" width="900" height="160"></canvas>
+<h3>top-20 inner units</h3><div id="topbars"></div>
+<h3>emo</h3><div id="emo"></div>
+<h3>unit vector</h3>
+<input id="uid" value="0" size="6"> <button onclick="loadUnit()">look</button>
+<div id="unit"></div>
+<script>
+let lastTick=0, buf=[];
+async function tick(){
+  try{
+    const r=await fetch('/api/state?since='+lastTick); const a=await r.json();
+    for(const x of a){ buf.push(x); if(x.tick>lastTick) lastTick=x.tick; }
+    if(buf.length>600) buf=buf.slice(-600);
+    draw();
+  }catch(e){}
+}
+function draw(){
+  const c=document.getElementById('chart'), g=c.getContext('2d');
+  g.clearRect(0,0,c.width,c.height);
+  const keys=['inner_act_sum','energy','need','e_ma'];
+  const colors=['#4af','#fa4','#f4a','#4f4'];
+  let max=1e-9; for(const b of buf) for(const k of keys) max=Math.max(max,b[k]||0);
+  keys.forEach((k,i)=>{ g.strokeStyle=colors[i]; g.beginPath();
+    buf.forEach((b,j)=>{ const x=j*900/Math.max(1,buf.length-1), y=160-(b[k]||0)/max*150;
+      if(j) g.lineTo(x,y); else g.moveTo(x,y); }); g.stroke(); });
+  if(buf.length){
+    const b=buf[buf.length-1];
+    document.getElementById('meta').textContent='tick '+b.tick+' inner_act '+b.inner_act_sum.toFixed(3)+' energy '+b.energy.toFixed(3)+' need '+(b.need||0).toFixed(4)+' e_ma '+(b.e_ma||0).toFixed(5);
+    const tb=document.getElementById('topbars'); tb.innerHTML='';
+    for(const u of (b.top_inner||[])){ const d=document.createElement('div');
+      d.style.width=(u.act*400)+'px'; d.style.height='10px'; d.style.background='#4af'; d.style.margin='1px 0';
+      d.title=u.idx+':'+u.act.toFixed(4); d.textContent=' '+u.idx+' '+u.act.toFixed(4); tb.appendChild(d); }
+    const em=document.getElementById('emo'); em.textContent=(b.emo||[]).map(x=>x.name+':'+x.proj.toFixed(3)).join('  ');
+  }
+}
+async function loadUnit(){
+  const id=document.getElementById('uid').value;
+  const r=await fetch('/api/unit?id='+id); const u=await r.json();
+  document.getElementById('unit').textContent='act '+u.act.toFixed(4)+' v=['+u.v.slice(0,8).map(x=>x.toFixed(3)).join(',')+'...]';
+}
+setInterval(tick,500); tick();
+</script></body></html>)HTML";
+    }
+};
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // State snapshot: fixed-layout binary, little-endian, CRC32 protected.
@@ -1606,8 +1857,85 @@ struct Options {
     bool quiet = false;
     bool debug = false;
     std::string statePath;
+    bool webui = false;
+    int webuiPort = 8765;
+    int webuiEvery = 1;
+    bool webuiExitOnEof = false;
     Config cfg;
 };
+
+std::string makeWebuiSample(const State& s, const std::string& token) {
+    const Config& cfg = s.cfg;
+    double innerAct = 0.0, energy = 0.0, entryAct = 0.0;
+    std::array<std::uint32_t, 16> hist{};
+    std::vector<std::pair<float, int>> innerRank, outRank;
+    innerRank.reserve(static_cast<std::size_t>(cfg.innerCount));
+    outRank.reserve(static_cast<std::size_t>(cfg.outCount));
+    for (int i = 0; i < cfg.innerCount; ++i) {
+        const float a = s.inner[static_cast<std::size_t>(i)].act;
+        innerAct += static_cast<double>(a);
+        energy += static_cast<double>(a) * static_cast<double>(a);
+        if (a > 1e-6f) innerRank.emplace_back(a, i);
+        int b = static_cast<int>(a * 16.0f);
+        if (b < 0) b = 0;
+        if (b > 15) b = 15;
+        ++hist[static_cast<std::size_t>(b)];
+    }
+    for (int i = 0; i < cfg.entryCount; ++i) {
+        entryAct += static_cast<double>(s.entry[static_cast<std::size_t>(i)].act);
+    }
+    for (int o = 0; o < cfg.outCount; ++o) {
+        const float a = s.out[static_cast<std::size_t>(o)].act;
+        if (a > 1e-6f) outRank.emplace_back(a, o);
+    }
+    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+    std::sort(innerRank.begin(), innerRank.end(), cmp);
+    std::sort(outRank.begin(), outRank.end(), cmp);
+
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(6);
+    std::string esc;
+    for (char c : token) {
+        if (c == '"' || c == '\\') { esc += '\\'; esc += c; }
+        else if (c == '\n' || c == '\r' || c == '\t') esc += ' ';
+        else if (static_cast<unsigned char>(c) < 0x20) esc += ' ';
+        else esc += c;
+    }
+    os << "{\"tick\":" << s.globalTick;
+    os << ",\"token\":\"" << esc << "\"";
+    os << ",\"inner_act_sum\":" << innerAct;
+    os << ",\"energy\":" << energy;
+    os << ",\"entry_act\":" << entryAct;
+    os << ",\"need\":" << s.need;
+    os << ",\"e_ma\":" << s.eMa;
+    os << ",\"top_inner\":[";
+    for (std::size_t k = 0; k < innerRank.size() && k < 20; ++k) {
+        if (k) os << ",";
+        os << "{\"idx\":" << innerRank[k].second << ",\"act\":" << innerRank[k].first << "}";
+    }
+    os << "],\"top_out\":[";
+    for (std::size_t k = 0; k < outRank.size() && k < 8; ++k) {
+        if (k) os << ",";
+        os << "{\"idx\":" << outRank[k].second << ",\"act\":" << outRank[k].first << "}";
+    }
+    os << "],\"emo\":[";
+    for (int e = 0; e < cfg.emotionDirs; ++e) {
+        double p = 0.0;
+        for (int i = 0; i < cfg.emotionZone; ++i) {
+            p += static_cast<double>(s.emotionDirs[static_cast<std::size_t>(e) * cfg.emotionZone + i]) *
+                 static_cast<double>(s.out[static_cast<std::size_t>(i)].act);
+        }
+        if (e) os << ",";
+        os << "{\"name\":\"" << kEmotionNames[e] << "\",\"proj\":" << p << "}";
+    }
+    os << "],\"hist\":[";
+    for (int b = 0; b < 16; ++b) { if (b) os << ","; os << hist[static_cast<std::size_t>(b)]; }
+    os << "]}";
+    return os.str();
+}
 
 void printUsage(std::ostream& os) {
     os << "Usage: vector_mind [options]\n"
@@ -1626,7 +1954,7 @@ void printUsage(std::ostream& os) {
        << "  --out-top-k N          output slots kept per tick (default 8)\n"
        << "  --out-fanout N         inner units gathered per out (default 256)\n"
        << "  --reflect-degree N     entry->out reflex edges per entry (default 4)\n"
-       << "  --reflect-scale F      reflex weight scale, 0 disables (default 0.5)\n"
+       << "  --reflect-scale F      reflex weight scale, 0 disables (default 0.45)\n"
        << "  --emotion-zone N       out slots reserved for emotion directions (default 32, 0 disables)\n"
        << "  --emotion-dirs N       emotion direction count (default 8)\n"
        << "  --emotion-sparsity N   nonzero slots per emotion direction (default 12)\n"
@@ -1640,6 +1968,10 @@ void printUsage(std::ostream& os) {
        << "  --sim-refresh-mode M   full | incremental (default incremental)\n"
        << "  --sim-eps E            per-unit change threshold for incremental refresh (default 1e-4)\n"
        << "  --sim-refresh-interval N  full refresh every N global ticks (default 4)\n"
+       << "  --webui                start local read-only WebUI on 127.0.0.1:8765\n"
+       << "  --webui-port N         WebUI port, 0 disables (default 8765)\n"
+       << "  --webui-every N        sample every N ticks (default 1)\n"
+       << "  --webui-exit-on-eof    exit after stdin EOF instead of serving\n"
        << "  --quiet                suppress per-token state summaries\n"
        << "  --debug                print extra per-token statistics\n"
        << "  --help                 show this help\n";
@@ -1707,6 +2039,26 @@ bool validateConfig(const Config& c, std::string& err) {
 
 }  // namespace
 
+bool readLineNonBlocking(std::string& out) {
+    static std::string pending;
+    char buf[4096];
+    for (;;) {
+        const std::size_t nl = pending.find('\n');
+        if (nl != std::string::npos) {
+            out = pending.substr(0, nl);
+            pending.erase(0, nl + 1);
+            return true;
+        }
+        pollfd pfd{0, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, 0);
+        if (pr <= 0) return false;
+        const ssize_t n = ::read(0, buf, sizeof(buf));
+        if (n <= 0) return false;
+        pending.append(buf, static_cast<std::size_t>(n));
+        if (pending.size() > 65536) return false;
+    }
+}
+
 int main(int argc, char** argv) {
     Options opt;
     for (int i = 1; i < argc; ++i) {
@@ -1734,6 +2086,25 @@ int main(int argc, char** argv) {
             if (!parseIntArg(value, dst)) { std::cerr << "vector_mind: invalid " << name << " value: " << value << "\n"; return false; }
             return true;
         };
+        if (arg == "--webui") { opt.webui = true; continue; }
+        if (arg == "--webui-exit-on-eof") { opt.webuiExitOnEof = true; continue; }
+        if (matches("--webui-port")) {
+            std::string value;
+            if (!takeValue("--webui-port", value)) { std::cerr << "vector_mind: --webui-port needs a value\n"; return 2; }
+            int n = 0;
+            if (!parseIntArg(value, n) || n < 0 || n > 65535) { std::cerr << "vector_mind: invalid --webui-port value\n"; return 2; }
+            opt.webuiPort = n;
+            if (n == 0) opt.webui = false;
+            continue;
+        }
+        if (matches("--webui-every")) {
+            std::string value;
+            if (!takeValue("--webui-every", value)) { std::cerr << "vector_mind: --webui-every needs a value\n"; return 2; }
+            int n = 0;
+            if (!parseIntArg(value, n) || n < 1) { std::cerr << "vector_mind: invalid --webui-every value\n"; return 2; }
+            opt.webuiEvery = n;
+            continue;
+        }
         if (matches("--steps-per-token")) {
             int n = 0;
             if (!readInt("--steps-per-token", n) || n < 1 || n > 1000000) {
@@ -1837,21 +2208,63 @@ int main(int argc, char** argv) {
         if (st == LoadStatus::Error) { std::cerr << "vector_mind: " << err << "\n"; return 1; }
     }
     State state = loaded ? std::move(*loaded) : State(opt.cfg, opt.seed);
+    WebUI webui;
+    if (opt.webui && opt.webuiPort > 0) {
+        webui.every = opt.webuiEvery;
+        if (!webui.start(opt.webuiPort)) {
+            std::cerr << "vector_mind: cannot start WebUI on 127.0.0.1:" << opt.webuiPort << "\n";
+            return 1;
+        }
+        std::cerr << "vector_mind: WebUI on http://127.0.0.1:" << opt.webuiPort << "/\n";
+    }
     std::string token;
     std::size_t tokenNo = state.tokenCount;
-    while (std::cin >> token) {
+    auto sample = [&](const std::string& tok) {
+        if (opt.webui && opt.webuiEvery > 0 && (state.globalTick % static_cast<std::uint64_t>(opt.webuiEvery)) == 0) {
+            webui.record(makeWebuiSample(state, tok));
+        }
+    };
+    auto feed = [&](const std::string& tok) {
         ++tokenNo;
-        injectToken(state, token);
-        for (int t = 0; t < opt.stepsPerToken; ++t) tick(state);
+        injectToken(state, tok);
+        if (!(opt.webui && webui.paused)) {
+            for (int t = 0; t < opt.stepsPerToken; ++t) {
+                tick(state);
+                sample(tok);
+            }
+        }
         state.tokenCount = tokenNo;
         if (!opt.statePath.empty()) {
             std::string err;
-            if (!saveStateSnapshot(opt.statePath, state, err)) { std::cerr << "vector_mind: " << err << "\n"; return 1; }
+            if (!saveStateSnapshot(opt.statePath, state, err)) { std::cerr << "vector_mind: " << err << "\n"; std::exit(1); }
         }
-        if (!opt.quiet) printSummary(state, token, tokenNo, opt.debug);
+        if (!opt.quiet) printSummary(state, tok, tokenNo, opt.debug);
+    };
+    if (opt.webui) {
+        std::string line;
+        bool eof = false;
+        while (!eof) {
+            webui.poll(state, opt.cfg);
+            if (readLineNonBlocking(line)) {
+                std::istringstream iss(line);
+                while (iss >> token) feed(token);
+            } else {
+                if (::poll(nullptr, 0, 20) < 0) break;
+                struct pollfd pfd{0, POLLIN, 0};
+                if (::poll(&pfd, 1, 20) > 0 && (pfd.revents & POLLHUP)) eof = true;
+            }
+        }
+        if (!opt.webuiExitOnEof) {
+            for (;;) {
+                webui.poll(state, opt.cfg);
+                ::poll(nullptr, 0, 50);
+            }
+        }
+    } else {
+        while (std::cin >> token) feed(token);
     }
     if (opt.idleTicks > 0) {
-        for (int t = 0; t < opt.idleTicks; ++t) tick(state);
+        for (int t = 0; t < opt.idleTicks; ++t) { tick(state); sample("(idle)"); }
         if (!opt.statePath.empty()) {
             std::string err;
             if (!saveStateSnapshot(opt.statePath, state, err)) { std::cerr << "vector_mind: " << err << "\n"; return 1; }

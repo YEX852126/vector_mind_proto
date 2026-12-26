@@ -71,7 +71,7 @@ printf 'c d\n' | ./build/vector_mind --state /tmp/vm.state --debug
 - `--out-top-k N`：每 tick 保留的活跃输出槽位数，默认 8。
 - `--out-fanout N`：每个输出槽位汇聚的内部单位数，默认 256。
 - `--reflect-degree N`：每个入口单位的反射弧出边数，默认 4。
-- `--reflect-scale F`：反射弧权重缩放，0 关闭反射弧，默认 0.5。
+- `--reflect-scale F`：反射弧权重缩放，0 关闭反射弧，默认 0.45（现役 3 个 seed 1/42/20250101 上 out 侧稳定分化后选定）。
 - `--emotion-zone N`：out 的 [0,N) 作为情绪方向区，0 关闭情绪读数与疲劳（默认 32）。
 - `--emotion-dirs N`：情绪方向数，默认 8（平静/警觉/兴奋/低落/亲近/回避/疲惫/好奇）。
 - `--emotion-sparsity N`：每个方向在情绪区内的非零槽位数，默认 12。
@@ -89,8 +89,28 @@ printf 'c d\n' | ./build/vector_mind --state /tmp/vm.state --debug
 - `--sim-eps E`：incremental 模式下单位判脏的 act/向量变化阈值，默认 1e-4。
 - `--sim-refresh-interval N`：每 N 个全局 tick 做一次全量刷新，默认 4（增量与全量共用）。
 - `--debug`：在摘要行尾追加 alive/mean_sim/sim_range/tick 统计。
+- `--webui`：开启本地只读 WebUI（默认端口 8765，详见 WebUI 小节）。
 - `--quiet`：不打印每个词后的状态摘要。
 - `--help`：显示帮助。
+
+
+
+## WebUI（CPU 版，可选）
+
+默认关闭，不影响既有输出、快照与回归。只绑 `127.0.0.1`，只读，不写状态、不改动力学；轮询方式（前端 500ms 拉取），SSE 暂未实现。
+
+```sh
+printf 'a b c\n' | ./build/vector_mind --webui --webui-port 8765 --quiet
+# 浏览器打开 http://127.0.0.1:8765/
+```
+
+- `--webui`：开启本地只读 WebUI（默认端口 8765）；`--webui-port 0` 关闭。
+- `--webui-port N`：端口，默认 8765，仅 127.0.0.1。
+- `--webui-every N`：每 N tick 采样一次，默认 1；环形缓冲最近 512 个样本（约 1MB 内存），不落盘。
+- `--webui-exit-on-eof`：stdin EOF 后退出；默认 EOF 后继续提供服务，Ctrl-C 结束。
+- 路由：`GET /`（内嵌页面，无 CDN）；`GET /api/state?since=N`（tick、inner_act_sum、energy、entry_act、top_inner 20、top_out 8、emo 8 方向、need、e_ma、hist 16 桶）；`GET /api/meta`；`GET /api/unit?id=N`（只读实时 v/base/act）；`POST /api/pause` / `POST /api/resume`（仅暂停/继续 tick 推进，不改动力学）。
+- 页面：实时数字 + inner_act/energy/need/e_ma 折线 + top-20 条形 + emo 读数 + 输入 unit id 看 32 维向量。
+- 安全：只绑 127.0.0.1；请求行上限 4KB；极简 GET/POST 解析；未知路径 404。
 
 ## 已知限制
 

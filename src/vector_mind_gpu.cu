@@ -52,7 +52,7 @@ struct Config {
     int outTopK = 8;
     int outFanout = 256;
     int reflectDegree = 4;
-    float reflectScale = 0.5f;
+    float reflectScale = 0.45f;
     int emotionZone = 32;
     int emotionDirs = 8;
     int emotionSparsity = 12;
@@ -1840,7 +1840,7 @@ void printUsage(std::ostream& os) {
        << "  --out-top-k N          output slots kept per tick (default 8)\n"
        << "  --out-fanout N         inner units gathered per out (default 256)\n"
        << "  --reflect-degree N     entry->out reflex edges per entry (default 4)\n"
-       << "  --reflect-scale F      reflex weight scale, 0 disables (default 0.5)\n"
+       << "  --reflect-scale F      reflex weight scale, 0 disables (default 0.45)\n"
        << "  --emotion-zone N       out slots reserved for emotion directions (default 32, 0 disables)\n"
        << "  --emotion-dirs N       emotion direction count (default 8)\n"
        << "  --emotion-sparsity N   nonzero slots per emotion direction (default 12)\n"
