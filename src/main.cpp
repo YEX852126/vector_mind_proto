@@ -37,6 +37,8 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <utility>
+#include <fstream>
+#include <unordered_map>
 #include <vector>
 #include "webui_page.h"
 
@@ -71,6 +73,9 @@ struct Config {
     float needDecay = 0.05f;   // per input tick, d *= (1 - needDecay * min(1, x_t / xRef))
     float needGain = 0.5f;     // d modulates entry injection only
     float needXRef = 0.05f;    // input energy reference for satisfaction speed
+    int entryTopK = 32;        // word-vector -> entry units used (semantic router)
+    float entryPower = 2.0f;   // cosine weight exponent
+    float entryScale = 0.95f;  // max activation amplitude for top aligned unit
     int groupSize() const { return innerCount / groupCount; }
     int outGroupCount() const { return outCount >= 8 ? 8 : outCount; }
     int outGroupSize() const { return outCount / outGroupCount(); }
@@ -145,6 +150,43 @@ void normalizeVec(std::vector<float>& v, const std::vector<float>& fallback) {
     const float inv = static_cast<float>(1.0 / std::sqrt(sum));
     for (float& x : v) x *= inv;
 }
+// Word vector table: word -> 32-d unit vector, loaded from a TSV file.
+// Runtime input only; not stored in the state snapshot.
+struct WordVectors {
+    std::vector<std::string> words;
+    std::vector<std::vector<float>> vecs;
+    std::unordered_map<std::string, std::size_t> index;
+
+    bool load(const std::string& path, int dim, std::string& err) {
+        std::ifstream in(path);
+        if (!in) { err = "cannot open word vectors '" + path + "'"; return false; }
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream iss(line);
+            std::string w;
+            if (!(iss >> w)) continue;
+            std::vector<float> v(static_cast<std::size_t>(dim), 0.0f);
+            for (int d = 0; d < dim; ++d) {
+                float x = 0.0f;
+                if (!(iss >> x)) { err = "word vectors '" + path + "': word '" + w + "' has fewer than " + std::to_string(dim) + " values"; return false; }
+                v[static_cast<std::size_t>(d)] = x;
+            }
+            index.emplace(w, words.size());
+            words.push_back(w);
+            vecs.push_back(std::move(v));
+        }
+        if (words.empty()) { err = "word vectors '" + path + "': no entries"; return false; }
+        return true;
+    }
+    const std::vector<float>* find(const std::string& w) const {
+        auto it = index.find(w);
+        if (it == index.end()) return nullptr;
+        return &vecs[it->second];
+    }
+};
+
+
 
 float cosSim(const std::vector<float>& a, const std::vector<float>& b) {
     double dot = 0.0;
@@ -189,6 +231,7 @@ struct State {
     std::vector<Edge> outConv;
     std::vector<std::vector<InEdge>> reflectIncoming;  // by out target
     std::vector<float> emotionDirs;  // [emotionDirs * emotionZone] f32, static
+    const WordVectors* wordVectors = nullptr;  // optional runtime word-vector table
     double eMa = 0.0;                // fatigue EMA of outMeanAct
     double need = 0.0;               // need / deprivation level in [0, 1]
     std::uint64_t seed = 0;
@@ -1295,6 +1338,52 @@ std::uint64_t fnv1a(const std::string& s) {
     return h;
 }
 
+// Inject using a semantic word vector: pick entry units whose base vector is
+// most aligned with the word vector and activate them with signed amplitudes.
+void injectWordVector(State& s, const std::vector<float>& wv, const float* amounts) {
+    (void)amounts;
+    const int E = s.cfg.entryCount;
+    const int dim = s.cfg.dim;
+    std::vector<std::pair<float, int>> rank;
+    rank.reserve(static_cast<std::size_t>(E));
+    for (int i = 0; i < E; ++i) {
+        double dot = 0.0, n2 = 0.0;
+        const Unit& u = s.entry[static_cast<std::size_t>(i)];
+        for (int d = 0; d < dim; ++d) {
+            dot += static_cast<double>(wv[static_cast<std::size_t>(d)]) * static_cast<double>(u.base[static_cast<std::size_t>(d)]);
+            n2 += static_cast<double>(u.base[static_cast<std::size_t>(d)]) * static_cast<double>(u.base[static_cast<std::size_t>(d)]);
+        }
+        const float c = static_cast<float>(dot / (std::sqrt(n2) + 1e-12));
+        if (c > 0.0f) rank.emplace_back(c, i);
+    }
+    std::sort(rank.begin(), rank.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+    const int kTop = std::min(s.cfg.entryTopK, static_cast<int>(rank.size()));
+    if (kTop <= 0) return;
+    const float needScale = 1.0f + s.cfg.needGain * static_cast<float>(s.need);
+    const float topCos = rank[0].first;
+    double wsum = 0.0;
+    std::vector<float> weights(static_cast<std::size_t>(kTop));
+    for (int r = 0; r < kTop; ++r) {
+        const float c = rank[static_cast<std::size_t>(r)].first;
+        const float w = std::pow(c / (topCos + 1e-12), s.cfg.entryPower);
+        weights[static_cast<std::size_t>(r)] = w;
+        wsum += static_cast<double>(w);
+    }
+    for (int r = 0; r < kTop; ++r) {
+        Unit& u = s.entry[static_cast<std::size_t>(rank[static_cast<std::size_t>(r)].second)];
+        const float amp = s.cfg.entryScale * weights[static_cast<std::size_t>(r)] * needScale;
+        u.act = std::min(kEntryMaxAct, u.act + amp);
+        for (int d = 0; d < dim; ++d) {
+            u.v[static_cast<std::size_t>(d)] = 0.85f * u.v[static_cast<std::size_t>(d)] + 0.15f * wv[static_cast<std::size_t>(d)];
+        }
+        normalizeVec(u.v, u.base);
+    }
+    (void)wsum;
+}
+
 // Temporary router only: maps a token to a deterministic entry-pattern key.
 // Built-in words and unknown words both end up in the same entry boundary.
 std::uint64_t routeKey(const std::string& token) {
@@ -1310,6 +1399,15 @@ std::uint64_t routeKey(const std::string& token) {
 // A token perturbs a few entry units with a fixed pattern (same token ->
 // same pattern). Entry activations linger; new tokens add onto them.
 void injectToken(State& s, const std::string& token) {
+    if (s.wordVectors != nullptr) {
+        const std::vector<float>* wv = s.wordVectors->find(token);
+        if (wv != nullptr) {
+            static const float semAmounts[3] = {0.95f, 0.60f, 0.30f};
+            injectWordVector(s, *wv, semAmounts);
+            return;
+        }
+        // OOV falls back to the original hash route.
+    }
     const Rng patternBase = Rng(routeKey(token));
     Rng rng(patternBase.state);
     const float amounts[3] = {0.95f, 0.60f, 0.30f};
@@ -1811,6 +1909,12 @@ struct Options {
     int webuiPort = 8765;
     int webuiEvery = 1;
     bool webuiExitOnEof = false;
+    std::string wordVectorsPath;
+    std::string vocabPath;
+    std::string synonymsPath;
+    std::string dumpInnerPath;
+    int dumpAtTick = -1;
+    bool dumpOut = false;
     Config cfg;
 };
 
@@ -1922,6 +2026,15 @@ void printUsage(std::ostream& os) {
        << "  --webui-port N         WebUI port, 0 disables (default 8765)\n"
        << "  --webui-every N        sample every N ticks (default 1)\n"
        << "  --webui-exit-on-eof    exit after stdin EOF instead of serving\n"
+       << "  --word-vectors PATH    word vector TSV (word<TAB>dim floats), optional\n"
+       << "  --entry-topk N         entry units used by semantic router (default 32)\n"
+       << "  --entry-power F        cosine weight exponent (default 2)\n"
+       << "  --entry-scale F        max activation amplitude (default 0.95)\n"
+       << "  --vocab PATH           word list path (optional)\n"
+       << "  --synonyms PATH        synonym pairs TSV for tests (optional)\n"
+       << "  --dump-inner PATH      write entry/inner activations after run (tests only)\n"
+       << "  --dump-at-tick N       only dump when globalTick==N (-1 = end)\n"
+       << "  --dump-out             also dump out slot activations\n"
        << "  --quiet                suppress per-token state summaries\n"
        << "  --debug                print extra per-token statistics\n"
        << "  --help                 show this help\n";
@@ -1984,6 +2097,9 @@ bool validateConfig(const Config& c, std::string& err) {
     if (!(c.needGain >= 0.0f) || c.needGain > 10.0f) { err = "--need-gain must be in [0, 10]"; return false; }
     if (!(c.needXRef > 0.0f) || c.needXRef > 10.0f) { err = "--need-xref must be in (0, 10]"; return false; }
     if (c.simRefreshInterval < 1) { err = "--sim-refresh-interval must be >= 1"; return false; }
+    if (c.entryTopK < 1) { err = "--entry-topk must be >= 1"; return false; }
+    if (!(c.entryPower > 0.0f)) { err = "--entry-power must be > 0"; return false; }
+    if (!(c.entryScale > 0.0f) || c.entryScale > 2.0f) { err = "--entry-scale must be in (0, 2]"; return false; }
     return true;
 }
 
@@ -2006,6 +2122,29 @@ bool readLineNonBlocking(std::string& out) {
         if (n <= 0) return false;
         pending.append(buf, static_cast<std::size_t>(n));
         if (pending.size() > 65536) return false;
+    }
+}
+
+void writeDump(const State& state, const Options& opt) {
+    if (opt.dumpInnerPath.empty()) return;
+    std::ofstream out(opt.dumpInnerPath);
+    if (!out) return;
+    for (int i = 0; i < state.cfg.entryCount; ++i) {
+        out << state.entry[static_cast<std::size_t>(i)].act;
+        if (i + 1 < state.cfg.entryCount) out << ' ';
+    }
+    out << "\n";
+    for (int i = 0; i < state.cfg.innerCount; ++i) {
+        out << state.inner[static_cast<std::size_t>(i)].act;
+        if (i + 1 < state.cfg.innerCount) out << ' ';
+    }
+    out << "\n";
+    if (opt.dumpOut) {
+        for (int i = 0; i < state.cfg.outCount; ++i) {
+            out << state.out[static_cast<std::size_t>(i)].act;
+            if (i + 1 < state.cfg.outCount) out << ' ';
+        }
+        out << "\n";
     }
 }
 
@@ -2036,6 +2175,40 @@ int main(int argc, char** argv) {
             if (!parseIntArg(value, dst)) { std::cerr << "vector_mind: invalid " << name << " value: " << value << "\n"; return false; }
             return true;
         };
+        if (matches("--word-vectors")) {
+            std::string value;
+            if (!takeValue("--word-vectors", value)) { std::cerr << "vector_mind: --word-vectors needs a path\n"; return 2; }
+            opt.wordVectorsPath = value;
+            continue;
+        }
+        if (matches("--entry-topk")) { int n = 0; if (!readInt("--entry-topk", n) || n < 1) { std::cerr << "vector_mind: invalid --entry-topk\n"; return 2; } opt.cfg.entryTopK = n; continue; }
+        if (matches("--entry-power")) { std::string value; if (!takeValue("--entry-power", value)) { std::cerr << "vector_mind: --entry-power needs a value\n"; return 2; } float d = 0; if (!parseFloatArg(value, d) || d <= 0 || d > 16) { std::cerr << "vector_mind: invalid --entry-power\n"; return 2; } opt.cfg.entryPower = d; continue; }
+        if (matches("--entry-scale")) { std::string value; if (!takeValue("--entry-scale", value)) { std::cerr << "vector_mind: --entry-scale needs a value\n"; return 2; } float d = 0; if (!parseFloatArg(value, d) || d <= 0 || d > 2) { std::cerr << "vector_mind: invalid --entry-scale\n"; return 2; } opt.cfg.entryScale = d; continue; }
+        if (matches("--vocab")) {
+            std::string value;
+            if (!takeValue("--vocab", value)) { std::cerr << "vector_mind: --vocab needs a path\n"; return 2; }
+            opt.vocabPath = value;
+            continue;
+        }
+        if (matches("--synonyms")) {
+            std::string value;
+            if (!takeValue("--synonyms", value)) { std::cerr << "vector_mind: --synonyms needs a path\n"; return 2; }
+            opt.synonymsPath = value;
+            continue;
+        }
+        if (matches("--dump-inner")) {
+            std::string value;
+            if (!takeValue("--dump-inner", value)) { std::cerr << "vector_mind: --dump-inner needs a path\n"; return 2; }
+            opt.dumpInnerPath = value;
+            continue;
+        }
+        if (matches("--dump-at-tick")) {
+            int n = 0;
+            if (!readInt("--dump-at-tick", n) || n < 0) { std::cerr << "vector_mind: invalid --dump-at-tick\n"; return 2; }
+            opt.dumpAtTick = n;
+            continue;
+        }
+        if (matches("--dump-out")) { opt.dumpOut = true; continue; }
         if (arg == "--webui") { opt.webui = true; continue; }
         if (arg == "--webui-exit-on-eof") { opt.webuiExitOnEof = true; continue; }
         if (matches("--webui-port")) {
@@ -2157,7 +2330,16 @@ int main(int argc, char** argv) {
         const LoadStatus st = loadStateSnapshot(opt.statePath, opt.cfg, loaded, err);
         if (st == LoadStatus::Error) { std::cerr << "vector_mind: " << err << "\n"; return 1; }
     }
+    WordVectors wordVecs;
+    if (!opt.wordVectorsPath.empty()) {
+        std::string werr;
+        if (!wordVecs.load(opt.wordVectorsPath, opt.cfg.dim, werr)) {
+            std::cerr << "vector_mind: " << werr << "\n";
+            return 1;
+        }
+    }
     State state = loaded ? std::move(*loaded) : State(opt.cfg, opt.seed);
+    if (!opt.wordVectorsPath.empty()) state.wordVectors = &wordVecs;
     WebUI webui;
     if (opt.webui && opt.webuiPort > 0) {
         webui.every = opt.webuiEvery;
@@ -2177,10 +2359,12 @@ int main(int argc, char** argv) {
     auto feed = [&](const std::string& tok) {
         ++tokenNo;
         injectToken(state, tok);
+        if (opt.dumpAtTick == 0) writeDump(state, opt);
         if (!(opt.webui && webui.paused)) {
             for (int t = 0; t < opt.stepsPerToken; ++t) {
                 tick(state);
                 sample(tok);
+                if (opt.dumpAtTick >= 0 && static_cast<int>(state.globalTick) == opt.dumpAtTick) writeDump(state, opt);
             }
         }
         state.tokenCount = tokenNo;
@@ -2213,6 +2397,7 @@ int main(int argc, char** argv) {
     } else {
         while (std::cin >> token) feed(token);
     }
+    if (!opt.dumpInnerPath.empty() && opt.dumpAtTick < 0) writeDump(state, opt);
     if (opt.idleTicks > 0) {
         for (int t = 0; t < opt.idleTicks; ++t) { tick(state); sample("(idle)"); }
         if (!opt.statePath.empty()) {
