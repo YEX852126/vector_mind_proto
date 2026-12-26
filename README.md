@@ -83,7 +83,7 @@ printf 'c d\n' | ./build/vector_mind --state /tmp/vm.state --debug
 - `--need-gain F`：需求增益，默认 0.5；need 只放大入口注入量 ×(1+needGain*d)（受 kEntryMaxAct 截断），不影响 out 阈值；设 0 关闭需求信号（与无需求层输出逐字节一致）。
 - `--need-xref F`：输入强度参考值，默认 0.05。
 - `--idle-ticks N`：输入结束后空跑 N tick 再打印一行 (idle) 摘要，默认 0（用于测疲劳恢复）。
-- `--word-vectors PATH`：加载词向量 TSV（每行 `词<TAB>32个浮点`，由 tests/build_word_vectors.py 从 data/corpus_tokens.txt 共现统计 + 确定性稀疏随机投影生成）。词向量覆盖语料中出现 ≥3 次的 1650 个中文词；不传该参数时沿用内置 8 词 + 哈希路由，输出逐字节不变。命中词表时按词向量与入口 base 对齐度取 top-3 入口单位激活并混入词向量；未命中词退回哈希路由。
+- `--word-vectors PATH`：加载词向量 TSV（每行 `词<TAB>32个浮点`，由 `tests/build_word_vectors.py` 从 `data/corpus_tokens.txt` 生成：窗口 ±5 共现、每上下文词确定性 hash 种子稀疏随机投影到 32 维、L2 归一化；参数 `--min-count` 默认 3、`--seed` 默认 20250101；同一语料可复现出同一 `word_vectors.tsv`）。当前语料 24217 句，`data/word_vectors.tsv` 3422 个中文词（出现 ≥3 次）；不传该参数时沿用内置 8 词 + 哈希路由，输出逐字节不变。命中词表时按词向量与入口 base 余弦取 top-32 连续权重（`--entry-topk` 32、`--entry-power` 2、`--entry-scale` 0.95），并混入词向量；未命中词退回哈希路由。
 - `--vocab PATH`：词表文件（可选）。
 - `--synonyms PATH`：近义词对 TSV（测试用，可选）。
 - `--dump-inner PATH`：运行后把 entry/inner 激活写入文件（仅测试用）。
