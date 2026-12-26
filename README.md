@@ -25,7 +25,7 @@ CUDA 版是可选的：CMake 用 `find_package(CUDAToolkit QUIET)` 检测，找�
 
 ## GPU 版
 
-`vector_mind_gpu` 是独立二进制，命令行参数与 CPU 版基本一致（`--steps-per-token`、`--seed`、`--state`、`--quiet`、各规模参数、`--out-count`、`--out-top-k`、`--out-fanout`、`--reflect-degree`、`--reflect-scale`、`--sim-refresh-mode`、`--sim-eps`、`--sim-refresh-interval`），并支持与 CPU 版相同的 v4 `--state PATH` 快照。
+`vector_mind_gpu` 是独立二进制，命令行参数与 CPU 版基本一致（`--steps-per-token`、`--seed`、`--state`、`--quiet`、各规模参数、`--out-count`、`--out-top-k`、`--out-fanout`、`--reflect-degree`、`--reflect-scale`、`--sim-refresh-mode`、`--sim-eps`、`--sim-refresh-interval`、`--need-*`、`--emotion-*`、`--fatigue-*`、`--word-vectors`、`--vocab`、`--synonyms`、`--entry-topk`、`--entry-power`、`--entry-scale`、`--webui`、`--webui-port`、`--webui-every`、`--webui-exit-on-eof`），并支持与 CPU 版相同的 v4 `--state PATH` 快照。语义入口（词向量路由）与 WebUI 均已与 CPU 对齐：`--word-vectors` 读同一份 `data/word_vectors.tsv`，映射逻辑同为与入口 base 余弦 top-32 连续权重 + 入口 v 混入 0.15，OOV 退回哈希；`--webui` 同默认 8765 端口、同 `/api/state` 字段、复用 `src/webui_page.h`。GPU WebUI 开销约 +3%（20 token 0.250s→0.258s，--webui-every 1）。
 
 ```sh
 printf 'a b\n' | ./build/vector_mind_gpu --steps-per-token 8
@@ -127,4 +127,4 @@ printf 'a b c\n' | ./build/vector_mind --webui --webui-port 8765 --quiet
 - 规模扩大后主要耗时在缓存的边余弦相似度全量刷新（O(E*dim)）；16k/64k 单位下的每 tick 开销随规模近似线性上升。
 - 说明：`--sim-refresh-mode incremental` 与 `full` 的耗时基本相当（实测差距约 ±5%）。原因是每 4 个 tick 必做一次全量刷新，而每 tick 判脏的单位约 100 个（2048 规模），其入边/出边重算加上周期全量把增量收益抵消；增量模式仅作为语义对照保留，不应宣传为瓶颈优化。
 - 快照与当前运行参数必须完全一致（拓扑不匹配即拒绝加载）；v4 与 v1/v2/v3 不兼容，旧档明确报 `old snapshot version 1/2/3 not supported` 退出 1。
-- 当前限制/未做（GPU 版）：无 `--debug`（报错退出 2）、与 CPU 版数值不逐位一致（浮点归约顺序差异，单 tick 一致、多 tick 累积约 1e-2；跨 GPU/CPU 读档同样只保证同进程自洽）；每次进程启动约 250ms 一次性固定开销（CUDA context 初始化）；GPU 存档/续跑每 token 增加约 0.11s（2048 规模）；实测每 tick 约 2048 近 0、65536 约 4.7ms、1048576 约 43~77ms（加输出层后 65536 20tok/160ticks 约 0.8~1.0s，显存峰值约 116 MiB）。
+- 当前限制（GPU 版）：无 `--debug`（报错退出 2）；与 CPU 版数值不逐位一致（浮点归约顺序差异，单 tick 一致、多 tick 累积约 1e-2；跨 GPU/CPU 读档同样只保证同进程自洽）；每次进程启动约 250ms 一次性固定开销（CUDA context 初始化）；GPU 存档/续跑每 token 增加约 0.11s（2048 规模）；实测每 tick 约 2048 近 0、65536 约 4.7ms、1048576 约 43~77ms（加输出层后 65536 20tok/160ticks 约 0.8~1.0s，显存峰值约 116 MiB）。

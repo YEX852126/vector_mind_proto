@@ -25,6 +25,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#include <fstream>
+#include <functional>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sstream>
+#include <unordered_map>
+#include "webui_page.h"
 
 namespace {
 
@@ -63,6 +72,9 @@ struct Config {
     float needDecay = 0.05f;
     float needGain = 0.5f;
     float needXRef = 0.05f;
+    int entryTopK = 32;
+    float entryPower = 2.0f;
+    float entryScale = 0.95f;
     int groupSize() const { return innerCount / groupCount; }
     int outGroupCount() const { return outCount >= 8 ? 8 : outCount; }
     int outGroupSize() const { return outCount / outGroupCount(); }
@@ -478,6 +490,142 @@ void buildHostData(const Config& cfg, std::uint64_t seed, HostData& h) {
 // In-CSR (inStart/inFrom/inEdgeIdx, eInStart/eInFrom/eInEdgeIdx) is derived
 // from edge targets and is rebuilt on load, never stored.
 // ---------------------------------------------------------------------------
+// ------------------------------ GPU WebUI -------------------------------
+// Optional local read-only HTTP server (127.0.0.1 only, no deps).
+struct GpuWebUI {
+    int listenFd = -1;
+    int port = 0;
+    int every = 1;
+    bool paused = false;
+    std::vector<std::string> ring;
+    std::size_t ringCap = 512;
+
+    ~GpuWebUI() { close(); }
+    void close() { if (listenFd >= 0) { ::close(listenFd); listenFd = -1; } }
+
+    bool start(int p) {
+        port = p;
+        listenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (listenFd < 0) return false;
+        int one = 1;
+        ::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<std::uint16_t>(port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(listenFd); listenFd = -1; return false;
+        }
+        if (::listen(listenFd, 16) != 0) { ::close(listenFd); listenFd = -1; return false; }
+        return true;
+    }
+
+    void record(const std::string& json) {
+        if (ring.size() >= ringCap) ring.erase(ring.begin());
+        ring.push_back(json);
+    }
+
+    static std::string httpResponse(int code, const char* type, const std::string& body) {
+        std::string r = "HTTP/1.1 " + std::to_string(code) + (code == 200 ? " OK\r\n" : " Not Found\r\n");
+        r += "Content-Type: ";
+        r += type;
+        r += "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        r += body;
+        return r;
+    }
+
+    static void sendAll(int fd, const std::string& data) {
+        std::size_t off = 0;
+        while (off < data.size()) {
+            const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            off += static_cast<std::size_t>(n);
+        }
+    }
+
+    void poll(const std::string& metaJson, const std::function<std::string(int)>& unitJson) {
+        if (listenFd < 0) return;
+        for (;;) {
+            pollfd pfd{listenFd, POLLIN, 0};
+            if (::poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) break;
+            const int cfd = ::accept4(listenFd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (cfd < 0) break;
+            handle(cfd, metaJson, unitJson);
+            ::close(cfd);
+        }
+    }
+
+    void handle(int fd, const std::string& metaJson, const std::function<std::string(int)>& unitJson) {
+        char buf[2048];
+        std::string req;
+        for (;;) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<std::size_t>(n));
+            if (req.size() > 4096) break;
+            if (req.find("\r\n\r\n") != std::string::npos) break;
+        }
+        if (req.empty()) return;
+        const std::size_t eol = req.find("\r\n");
+        const std::string line = req.substr(0, eol == std::string::npos ? req.size() : eol);
+        const std::size_t sp1 = line.find(' ');
+        const std::size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : line.find(' ', sp1 + 1);
+        if (sp1 == std::string::npos || sp2 == std::string::npos) {
+            sendAll(fd, httpResponse(404, "text/plain", "bad request\n")); return;
+        }
+        const std::string method = line.substr(0, sp1);
+        const std::string target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+        const std::size_t q = target.find('?');
+        const std::string path = target.substr(0, q);
+        const std::string query = (q == std::string::npos) ? "" : target.substr(q + 1);
+
+        if (method == "GET" && path == "/") {
+            sendAll(fd, httpResponse(200, "text/html; charset=utf-8", std::string(kWebuiPageHtml)));
+            return;
+        }
+        if (method == "GET" && path == "/api/state") {
+            std::uint64_t since = 0; bool haveSince = false;
+            std::size_t p = query.find("since=");
+            if (p != std::string::npos) { since = std::strtoull(query.c_str() + p + 6, nullptr, 10); haveSince = true; }
+            std::string body = "[";
+            bool first = true;
+            for (const std::string& j : ring) {
+                if (haveSince) {
+                    const std::size_t t = j.find("\"tick\":");
+                    if (t != std::string::npos) {
+                        const std::uint64_t tick = std::strtoull(j.c_str() + t + 7, nullptr, 10);
+                        if (tick <= since) continue;
+                    }
+                }
+                if (!first) body += ",";
+                first = false;
+                body += j;
+            }
+            body += "]";
+            sendAll(fd, httpResponse(200, "application/json", body));
+            return;
+        }
+        if (method == "GET" && path == "/api/meta") {
+            sendAll(fd, httpResponse(200, "application/json", metaJson));
+            return;
+        }
+        if (method == "GET" && path == "/api/unit") {
+            std::size_t p = query.find("id=");
+            if (p == std::string::npos) { sendAll(fd, httpResponse(404, "text/plain", "missing id\n")); return; }
+            const int id = static_cast<int>(std::strtol(query.c_str() + p + 3, nullptr, 10));
+            sendAll(fd, httpResponse(200, "application/json", unitJson(id)));
+            return;
+        }
+        if (method == "POST" && (path == "/api/pause" || path == "/api/resume")) {
+            paused = (path == "/api/pause");
+            sendAll(fd, httpResponse(200, "application/json", paused ? "{\"ok\":true,\"paused\":true}" : "{\"ok\":true,\"paused\":false}"));
+            return;
+        }
+        sendAll(fd, httpResponse(404, "text/plain", "not found\n"));
+    }
+};
+
+
 constexpr char kStateMagic[8] = {'V', 'M', 'I', 'N', 'D', '0', '0', '4'};
 constexpr char kOldStateMagic1[8] = {'V', 'M', 'I', 'N', 'D', '0', '0', '1'};
 constexpr char kOldStateMagic2[8] = {'V', 'M', 'I', 'N', 'D', '0', '0', '2'};
@@ -1186,6 +1334,40 @@ __global__ void k_needUpdate(int E, const float* entryAct, double* need, float r
     }
 }
 
+// Word vector table (runtime input only; not stored in snapshot).
+struct WordVectors {
+    std::vector<std::string> words;
+    std::vector<std::vector<float>> vecs;
+    std::unordered_map<std::string, std::size_t> index;
+    bool load(const std::string& path, int dim, std::string& err) {
+        std::ifstream in(path);
+        if (!in) { err = "cannot open word vectors '" + path + "'"; return false; }
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream iss(line);
+            std::string w;
+            if (!(iss >> w)) continue;
+            std::vector<float> v(static_cast<std::size_t>(dim), 0.0f);
+            for (int d = 0; d < dim; ++d) {
+                float x = 0.0f;
+                if (!(iss >> x)) { err = "word vectors '" + path + "': word '" + w + "' has fewer than " + std::to_string(dim) + " values"; return false; }
+                v[static_cast<std::size_t>(d)] = x;
+            }
+            index.emplace(w, words.size());
+            words.push_back(w);
+            vecs.push_back(std::move(v));
+        }
+        if (words.empty()) { err = "word vectors '" + path + "': no entries"; return false; }
+        return true;
+    }
+    const std::vector<float>* find(const std::string& w) const {
+        auto it = index.find(w);
+        if (it == index.end()) return nullptr;
+        return &vecs[it->second];
+    }
+};
+
 // Single-thread injection: mirrors CPU injectToken RNG sequence exactly.
 __global__ void k_inject(int E, int dim, int entryCount, std::uint64_t routeKey,
                          float* entryAct, float* entryV, const float* entryBase, float needScale) {
@@ -1412,6 +1594,13 @@ struct Dev {
     double *eMaDevice;
     double *needDevice;
     std::vector<float> hEmotionDirs;
+    const WordVectors* wordVectors = nullptr;
+    std::vector<float> hEntryBase;
+    std::uint64_t seedForMeta = 0;
+    int webuiEvery = 1;
+    bool webuiPaused = false;
+    double cachedNeed = 0.0;
+    double cachedEma = 0.0;
     std::uint8_t *dirtyInner, *dirtyEntry, *dirtyOut;
     int *idxSrc, *sortedIdx, *sortIdxTmp;
     float *scoreIn, *sortedScore, *sortScoreTmp;
@@ -1518,6 +1707,7 @@ struct Dev {
         CUDA_CHECK(cudaMemcpy(eMaDevice, &h.eMa, sizeof(double), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(needDevice, &h.need, sizeof(double), cudaMemcpyHostToDevice));
         hEmotionDirs = h.emotionDirs;
+        hEntryBase = h.entryBase;
         const int ED = N * deg, EE = E * edeg;
         if (haveSims) {
             up(innerSim, h.innerSim); up(entrySim, h.entrySim);
@@ -1578,11 +1768,88 @@ void downloadDeviceState(const Dev& d, HostData& h) {
 }
 int ceilDiv(int a, int b) { return (a + b - 1) / b; }
 
+__global__ void k_applyWordVec(int dim, int n, const int* idxs, const float* amps, const float* wv,
+                              float* entryAct, float* entryV) {
+    const int r = blockIdx.x;
+    if (r >= n) return;
+    const int i = idxs[r];
+    const float amp = amps[r];
+    if (amp > 0.0f) {
+        float a = entryAct[i] + amp;
+        if (a > kEntryMaxAct) a = kEntryMaxAct;
+        entryAct[i] = a;
+    }
+    double sumsq = 0.0;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        const float nv = 0.85f * entryV[static_cast<std::size_t>(i) * dim + d] + 0.15f * wv[d];
+        entryV[static_cast<std::size_t>(i) * dim + d] = nv;
+        sumsq += static_cast<double>(nv) * static_cast<double>(nv);
+    }
+    __shared__ double ssum[256];
+    ssum[threadIdx.x] = sumsq;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+        if (threadIdx.x < st) ssum[threadIdx.x] += ssum[threadIdx.x + st];
+        __syncthreads();
+    }
+    const double total = ssum[0];
+    if (total < 1e-12) {
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) entryV[static_cast<std::size_t>(i) * dim + d] = wv[d];
+    } else {
+        const float inv = static_cast<float>(1.0 / sqrt(total));
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) entryV[static_cast<std::size_t>(i) * dim + d] *= inv;
+    }
+}
+
 void injectTokenDev(Dev& d, const std::string& token) {
-    const std::uint64_t key = routeKey(token);
     double hNeed = 0.0;
     CUDA_CHECK(cudaMemcpy(&hNeed, d.needDevice, sizeof(double), cudaMemcpyDeviceToHost));
     const float needScale = 1.0f + d.cfg.needGain * static_cast<float>(hNeed);
+    if (d.wordVectors != nullptr) {
+        const std::vector<float>* wv = d.wordVectors->find(token);
+        if (wv != nullptr) {
+            const int E = d.cfg.entryCount, dim = d.cfg.dim;
+            std::vector<std::pair<float, int>> rank;
+            rank.reserve(static_cast<std::size_t>(E));
+            for (int i = 0; i < E; ++i) {
+                double dot = 0.0, n2 = 0.0;
+                for (int dd = 0; dd < dim; ++dd) {
+                    dot += static_cast<double>((*wv)[static_cast<std::size_t>(dd)]) * static_cast<double>(d.hEntryBase[static_cast<std::size_t>(i) * dim + dd]);
+                    n2 += static_cast<double>(d.hEntryBase[static_cast<std::size_t>(i) * dim + dd]) * static_cast<double>(d.hEntryBase[static_cast<std::size_t>(i) * dim + dd]);
+                }
+                const float c = static_cast<float>(dot / (std::sqrt(n2) + 1e-12));
+                if (c > 0.0f) rank.emplace_back(c, i);
+            }
+            std::sort(rank.begin(), rank.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            const int kTop = std::min(d.cfg.entryTopK, static_cast<int>(rank.size()));
+            if (kTop > 0) {
+                const float topCos = rank[0].first;
+                std::vector<int> idxs(static_cast<std::size_t>(kTop));
+                std::vector<float> amps(static_cast<std::size_t>(kTop));
+                for (int r = 0; r < kTop; ++r) {
+                    const float c = rank[static_cast<std::size_t>(r)].first;
+                    const float w = std::pow(c / (topCos + 1e-12f), d.cfg.entryPower);
+                    idxs[static_cast<std::size_t>(r)] = rank[static_cast<std::size_t>(r)].second;
+                    amps[static_cast<std::size_t>(r)] = d.cfg.entryScale * w * needScale;
+                }
+                int* dIdx = nullptr; float* dAmp = nullptr; float* dWv = nullptr;
+                CUDA_CHECK(cudaMalloc(&dIdx, idxs.size() * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&dAmp, amps.size() * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&dWv, wv->size() * sizeof(float)));
+                CUDA_CHECK(cudaMemcpy(dIdx, idxs.data(), idxs.size() * sizeof(int), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dAmp, amps.data(), amps.size() * sizeof(float), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dWv, wv->data(), wv->size() * sizeof(float), cudaMemcpyHostToDevice));
+                k_applyWordVec<<<kTop, 256>>>(dim, kTop, dIdx, dAmp, dWv, d.entryAct, d.entryV);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaFree(dIdx)); CUDA_CHECK(cudaFree(dAmp)); CUDA_CHECK(cudaFree(dWv));
+                return;
+            }
+        }
+    }
+    const std::uint64_t key = routeKey(token);
     k_inject<<<1, 1>>>(d.E, d.dim, d.entryCount, key, d.entryAct, d.entryV, d.entryBase, needScale);
 }
 
@@ -1765,6 +2032,105 @@ Summary computeSummary(Dev& d) {
     return s;
 }
 
+std::string gpuWebuiMeta(const Dev& d) {
+    std::string b = "{";
+    b += "\"seed\":" + std::to_string(d.seedForMeta);
+    b += ",\"entryCount\":" + std::to_string(d.cfg.entryCount);
+    b += ",\"innerCount\":" + std::to_string(d.cfg.innerCount);
+    b += ",\"dim\":" + std::to_string(d.cfg.dim);
+    b += ",\"outCount\":" + std::to_string(d.cfg.outCount);
+    b += ",\"outTopK\":" + std::to_string(d.cfg.outTopK);
+    b += ",\"emotionZone\":" + std::to_string(d.cfg.emotionZone);
+    b += ",\"emotionDirs\":" + std::to_string(d.cfg.emotionDirs);
+    b += ",\"ringCap\":512,\"every\":" + std::to_string(d.webuiEvery);
+    b += ",\"paused\":" + std::string(d.webuiPaused ? "true" : "false");
+    b += ",\"tick\":" + std::to_string(d.globalTick);
+    b += ",\"tokenCount\":" + std::to_string(d.tokenCount);
+    b += ",\"version\":\"VMIND004\"}";
+    return b;
+}
+
+std::string gpuWebuiSample(const Dev& d, const std::string& token) {
+    const Config& cfg = d.cfg;
+    std::vector<float> inner(static_cast<std::size_t>(d.N)), entry(static_cast<std::size_t>(d.E)), out(static_cast<std::size_t>(d.OC));
+    CUDA_CHECK(cudaMemcpy(inner.data(), d.innerAct, inner.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(entry.data(), d.entryAct, entry.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(out.data(), d.outAct, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    double innerAct = 0.0, energy = 0.0, entryAct = 0.0;
+    std::array<std::uint32_t, 16> hist{};
+    std::vector<std::pair<float, int>> innerRank, outRank;
+    innerRank.reserve(inner.size()); outRank.reserve(out.size());
+    for (int i = 0; i < d.N; ++i) {
+        const float a = inner[static_cast<std::size_t>(i)];
+        innerAct += a; energy += static_cast<double>(a) * a;
+        if (a > 1e-6f) innerRank.emplace_back(a, i);
+        int bb = static_cast<int>(a * 16.0f); if (bb < 0) bb = 0; if (bb > 15) bb = 15;
+        ++hist[static_cast<std::size_t>(bb)];
+    }
+    for (int i = 0; i < d.E; ++i) entryAct += entry[static_cast<std::size_t>(i)];
+    for (int i = 0; i < d.OC; ++i) { const float a = out[static_cast<std::size_t>(i)]; if (a > 1e-6f) outRank.emplace_back(a, i); }
+    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+    std::sort(innerRank.begin(), innerRank.end(), cmp);
+    std::sort(outRank.begin(), outRank.end(), cmp);
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(6);
+    std::string esc;
+    for (char c : token) {
+        if (c == '"' || c == '\\') { esc += '\\'; esc += c; }
+        else if (c == '\n' || c == '\r' || c == '\t') esc += ' ';
+        else if (static_cast<unsigned char>(c) < 0x20) esc += ' ';
+        else esc += c;
+    }
+    os << "{\"tick\":" << d.globalTick;
+    os << ",\"token\":\"" << esc << "\"";
+    os << ",\"inner_act_sum\":" << innerAct;
+    os << ",\"energy\":" << energy;
+    os << ",\"entry_act\":" << entryAct;
+    double hNeed = 0.0, hEma = 0.0;
+    CUDA_CHECK(cudaMemcpy(&hNeed, d.needDevice, sizeof(double), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&hEma, d.eMaDevice, sizeof(double), cudaMemcpyDeviceToHost));
+    os << ",\"need\":" << hNeed;
+    os << ",\"e_ma\":" << hEma;
+    os << ",\"top_inner\":[";
+    for (std::size_t k = 0; k < innerRank.size() && k < 20; ++k) { if (k) os << ","; os << "{\"idx\":" << innerRank[k].second << ",\"act\":" << innerRank[k].first << "}"; }
+    os << "],\"top_out\":[";
+    for (std::size_t k = 0; k < outRank.size() && k < 8; ++k) { if (k) os << ","; os << "{\"idx\":" << outRank[k].second << ",\"act\":" << outRank[k].first << "}"; }
+    os << "],\"emo\":[";
+    for (int e = 0; e < cfg.emotionDirs; ++e) {
+        double p = 0.0;
+        for (int i = 0; i < cfg.emotionZone; ++i) {
+            p += static_cast<double>(d.hEmotionDirs[static_cast<std::size_t>(e) * cfg.emotionZone + i]) * static_cast<double>(out[static_cast<std::size_t>(i)]);
+        }
+        if (e) os << ",";
+        static const char* const names[8] = {"平静","警觉","兴奋","低落","亲近","回避","疲惫","好奇"};
+        os << "{\"name\":\"" << names[e] << "\",\"proj\":" << p << "}";
+    }
+    os << "],\"hist\":[";
+    for (int bb = 0; bb < 16; ++bb) { if (bb) os << ","; os << hist[static_cast<std::size_t>(bb)]; }
+    os << "]}";
+    return os.str();
+}
+
+std::string gpuWebuiUnit(const Dev& d, int id) {
+    if (id < 0 || id >= d.cfg.innerCount) return "{}";
+    const int dim = d.cfg.dim;
+    std::vector<float> v(static_cast<std::size_t>(dim)), base(static_cast<std::size_t>(dim)), act(1);
+    CUDA_CHECK(cudaMemcpy(v.data(), d.innerV + static_cast<std::size_t>(id) * dim, dim * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(base.data(), d.innerBase + static_cast<std::size_t>(id) * dim, dim * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(act.data(), d.innerAct + id, sizeof(float), cudaMemcpyDeviceToHost));
+    std::ostringstream os;
+    os << "{\"id\":" << id << ",\"act\":" << act[0];
+    os << ",\"decay\":0,\"restore\":0,\"v\":[";
+    for (int dd = 0; dd < dim; ++dd) { if (dd) os << ","; os << v[static_cast<std::size_t>(dd)]; }
+    os << "],\"base\":[";
+    for (int dd = 0; dd < dim; ++dd) { if (dd) os << ","; os << base[static_cast<std::size_t>(dd)]; }
+    os << "]}";
+    return os.str();
+}
+
 std::string shortenToken(const std::string& token) {
     const std::size_t kMaxBytes = 30;
     if (token.size() <= kMaxBytes) return token;
@@ -1814,6 +2180,16 @@ struct Options {
     std::uint64_t seed = 20250101ULL;
     bool quiet = false;
     std::string statePath;
+    std::string wordVectorsPath;
+    std::string vocabPath;
+    std::string synonymsPath;
+    std::string dumpInnerPath;
+    int dumpAtTick = -1;
+    bool dumpOut = false;
+    bool webui = false;
+    int webuiPort = 8765;
+    int webuiEvery = 1;
+    bool webuiExitOnEof = false;
     Config cfg;
 };
 
@@ -1845,6 +2221,19 @@ void printUsage(std::ostream& os) {
        << "  --need-decay F         input-tick need decay rate (default 0.05)\n"
        << "  --need-gain F          need modulation gain, 0 disables (default 0.5)\n"
        << "  --need-xref F          input energy reference for need decay (default 0.05)\n"
+       << "  --word-vectors PATH    word vector TSV (word<TAB>dim floats), optional\n"
+       << "  --vocab PATH           word list path (optional)\n"
+       << "  --synonyms PATH        synonym pairs TSV for tests (optional)\n"
+       << "  --entry-topk N         entry units used by semantic router (default 32)\n"
+       << "  --entry-power F        cosine weight exponent (default 2)\n"
+       << "  --entry-scale F        max activation amplitude (default 0.95)\n"
+       << "  --dump-inner PATH      write entry/inner activations (tests only)\n"
+       << "  --dump-at-tick N       only dump when globalTick==N (-1 = end)\n"
+       << "  --dump-out             also dump out slot activations\n"
+       << "  --webui                start local read-only WebUI on 127.0.0.1:8765\n"
+       << "  --webui-port N         WebUI port, 0 disables (default 8765)\n"
+       << "  --webui-every N        sample every N ticks (default 1)\n"
+       << "  --webui-exit-on-eof    exit after stdin EOF instead of serving\n"
        << "  --sim-refresh-mode M   full | incremental (default incremental)\n"
        << "  --sim-eps E            per-unit change threshold (default 1e-4)\n"
        << "  --sim-refresh-interval N  full refresh every N ticks (default 4)\n"
@@ -1907,10 +2296,52 @@ bool validateConfig(const Config& c, std::string& err) {
     if (!(c.needGain >= 0.0f) || c.needGain > 10.0f) { err = "--need-gain must be in [0, 10]"; return false; }
     if (!(c.needXRef > 0.0f) || c.needXRef > 10.0f) { err = "--need-xref must be in (0, 10]"; return false; }
     if (c.simRefreshInterval < 1) { err = "--sim-refresh-interval must be >= 1"; return false; }
+    if (c.entryTopK < 1) { err = "--entry-topk must be >= 1"; return false; }
+    if (!(c.entryPower > 0.0f)) { err = "--entry-power must be > 0"; return false; }
+    if (!(c.entryScale > 0.0f) || c.entryScale > 2.0f) { err = "--entry-scale must be in (0, 2]"; return false; }
     return true;
 }
 
 }  // namespace
+
+void writeGpuDump(Dev& d, const Options& opt) {
+    if (opt.dumpInnerPath.empty()) return;
+    std::ofstream out(opt.dumpInnerPath);
+    if (!out) return;
+    std::vector<float> e(static_cast<std::size_t>(d.E)), in(static_cast<std::size_t>(d.N)), o;
+    CUDA_CHECK(cudaMemcpy(e.data(), d.entryAct, e.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(in.data(), d.innerAct, in.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (std::size_t i = 0; i < e.size(); ++i) { if (i) out << ' '; out << e[i]; }
+    out << "\n";
+    for (std::size_t i = 0; i < in.size(); ++i) { if (i) out << ' '; out << in[i]; }
+    out << "\n";
+    if (opt.dumpOut) {
+        o.resize(static_cast<std::size_t>(d.OC));
+        CUDA_CHECK(cudaMemcpy(o.data(), d.outAct, o.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < o.size(); ++i) { if (i) out << ' '; out << o[i]; }
+        out << "\n";
+    }
+}
+
+bool gpuReadLineNonBlocking(std::string& out) {
+    static std::string pending;
+    char buf[4096];
+    for (;;) {
+        const std::size_t nl = pending.find('\n');
+        if (nl != std::string::npos) {
+            out = pending.substr(0, nl);
+            pending.erase(0, nl + 1);
+            return true;
+        }
+        pollfd pfd{0, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, 0);
+        if (pr <= 0) return false;
+        const ssize_t n = ::read(0, buf, sizeof(buf));
+        if (n <= 0) return false;
+        pending.append(buf, static_cast<std::size_t>(n));
+        if (pending.size() > 65536) return false;
+    }
+}
 
 int main(int argc, char** argv) {
     Options opt;
@@ -1959,6 +2390,19 @@ int main(int argc, char** argv) {
         if (matches("--need-decay")) { std::string v; if (!takeValue("--need-decay", v)) { std::cerr << "vector_mind_gpu: --need-decay needs a value\n"; return 2; } float d = 0; if (!parseFloatArg(v, d) || d < 0 || d > 1) { std::cerr << "vector_mind_gpu: invalid --need-decay\n"; return 2; } opt.cfg.needDecay = d; continue; }
         if (matches("--need-gain")) { std::string v; if (!takeValue("--need-gain", v)) { std::cerr << "vector_mind_gpu: --need-gain needs a value\n"; return 2; } float d = 0; if (!parseFloatArg(v, d) || d < 0 || d > 10) { std::cerr << "vector_mind_gpu: invalid --need-gain\n"; return 2; } opt.cfg.needGain = d; continue; }
         if (matches("--need-xref")) { std::string v; if (!takeValue("--need-xref", v)) { std::cerr << "vector_mind_gpu: --need-xref needs a value\n"; return 2; } float d = 0; if (!parseFloatArg(v, d) || d <= 0 || d > 10) { std::cerr << "vector_mind_gpu: invalid --need-xref\n"; return 2; } opt.cfg.needXRef = d; continue; }
+        if (matches("--word-vectors")) { std::string v; if (!takeValue("--word-vectors", v)) { std::cerr << "vector_mind_gpu: --word-vectors needs a path\n"; return 2; } opt.wordVectorsPath = v; continue; }
+        if (matches("--vocab")) { std::string v; if (!takeValue("--vocab", v)) { std::cerr << "vector_mind_gpu: --vocab needs a path\n"; return 2; } opt.vocabPath = v; continue; }
+        if (matches("--synonyms")) { std::string v; if (!takeValue("--synonyms", v)) { std::cerr << "vector_mind_gpu: --synonyms needs a path\n"; return 2; } opt.synonymsPath = v; continue; }
+        if (matches("--entry-topk")) { int n = 0; if (!readInt("--entry-topk", n) || n < 1) { std::cerr << "vector_mind_gpu: invalid --entry-topk\n"; return 2; } opt.cfg.entryTopK = n; continue; }
+        if (matches("--entry-power")) { std::string v; if (!takeValue("--entry-power", v)) { std::cerr << "vector_mind_gpu: --entry-power needs a value\n"; return 2; } float d = 0; if (!parseFloatArg(v, d) || d <= 0 || d > 16) { std::cerr << "vector_mind_gpu: invalid --entry-power\n"; return 2; } opt.cfg.entryPower = d; continue; }
+        if (matches("--entry-scale")) { std::string v; if (!takeValue("--entry-scale", v)) { std::cerr << "vector_mind_gpu: --entry-scale needs a value\n"; return 2; } float d = 0; if (!parseFloatArg(v, d) || d <= 0 || d > 2) { std::cerr << "vector_mind_gpu: invalid --entry-scale\n"; return 2; } opt.cfg.entryScale = d; continue; }
+        if (matches("--dump-inner")) { std::string v; if (!takeValue("--dump-inner", v)) { std::cerr << "vector_mind_gpu: --dump-inner needs a path\n"; return 2; } opt.dumpInnerPath = v; continue; }
+        if (matches("--dump-at-tick")) { int n = 0; if (!readInt("--dump-at-tick", n) || n < 0) { std::cerr << "vector_mind_gpu: invalid --dump-at-tick\n"; return 2; } opt.dumpAtTick = n; continue; }
+        if (matches("--dump-out")) { opt.dumpOut = true; continue; }
+        if (arg == "--webui") { opt.webui = true; continue; }
+        if (arg == "--webui-exit-on-eof") { opt.webuiExitOnEof = true; continue; }
+        if (matches("--webui-port")) { std::string v; if (!takeValue("--webui-port", v)) { std::cerr << "vector_mind_gpu: --webui-port needs a value\n"; return 2; } int n = 0; if (!parseIntArg(v, n) || n < 0 || n > 65535) { std::cerr << "vector_mind_gpu: invalid --webui-port\n"; return 2; } opt.webuiPort = n; if (n == 0) opt.webui = false; continue; }
+        if (matches("--webui-every")) { std::string v; if (!takeValue("--webui-every", v)) { std::cerr << "vector_mind_gpu: --webui-every needs a value\n"; return 2; } int n = 0; if (!parseIntArg(v, n) || n < 1) { std::cerr << "vector_mind_gpu: invalid --webui-every\n"; return 2; } opt.webuiEvery = n; continue; }
         if (matches("--sim-refresh-mode")) {
             std::string v;
             if (!takeValue("--sim-refresh-mode", v)) { std::cerr << "vector_mind_gpu: --sim-refresh-mode needs a value\n"; return 2; }
@@ -2002,10 +2446,30 @@ int main(int argc, char** argv) {
         loadedGlobalTick = 0;
         loadedTokenCount = 0;
     }
+    WordVectors wordVecs;
+    if (!opt.wordVectorsPath.empty()) {
+        std::string werr;
+        if (!wordVecs.load(opt.wordVectorsPath, opt.cfg.dim, werr)) {
+            std::cerr << "vector_mind_gpu: " << werr << "\n";
+            return 1;
+        }
+    }
     Dev dev;
     dev.cfg = opt.cfg;
     dev.allocAll();
     dev.uploadHost(h);
+    if (!opt.wordVectorsPath.empty()) dev.wordVectors = &wordVecs;
+    dev.seedForMeta = seed;
+    dev.webuiEvery = opt.webuiEvery;
+    GpuWebUI webui;
+    if (opt.webui && opt.webuiPort > 0) {
+        webui.every = opt.webuiEvery;
+        if (!webui.start(opt.webuiPort)) {
+            std::cerr << "vector_mind_gpu: cannot start WebUI on 127.0.0.1:" << opt.webuiPort << "\n";
+            return 1;
+        }
+        std::cerr << "vector_mind_gpu: WebUI on http://127.0.0.1:" << opt.webuiPort << "/\n";
+    }
     dev.globalTick = loadedGlobalTick;
     dev.tokenCount = loadedTokenCount;
     dev.hEmotionDirs = dev.cfg.emotionZone > 0 ? h.emotionDirs : std::vector<float>();
@@ -2014,12 +2478,30 @@ int main(int argc, char** argv) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
 
+    auto sample = [&](const std::string& tok) {
+        if (opt.webui && opt.webuiEvery > 0 && (dev.globalTick % static_cast<std::uint64_t>(opt.webuiEvery)) == 0) {
+            dev.cachedNeed = dev.cachedNeed;
+            webui.record(gpuWebuiSample(dev, tok));
+        }
+    };
+    auto pollWebui = [&]() {
+        if (!opt.webui) return;
+        webui.poll(gpuWebuiMeta(dev), [&](int id) { return gpuWebuiUnit(dev, id); });
+    };
     std::string token;
     std::size_t tokenNo = static_cast<std::size_t>(dev.tokenCount);
-    while (std::cin >> token) {
+    auto feed = [&](const std::string& token) {
         ++tokenNo;
         injectTokenDev(dev, token);
-        for (int t = 0; t < opt.stepsPerToken; ++t) tickDev(dev);
+        if (opt.dumpAtTick == 0) writeGpuDump(dev, opt);
+        if (!(opt.webui && webui.paused)) {
+            for (int t = 0; t < opt.stepsPerToken; ++t) {
+                tickDev(dev);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                if (opt.dumpAtTick >= 0 && static_cast<int>(dev.globalTick) == opt.dumpAtTick) writeGpuDump(dev, opt);
+                sample(token);
+            }
+        }
         dev.tokenCount = tokenNo;
         CUDA_CHECK(cudaDeviceSynchronize());
         if (!opt.statePath.empty()) {
@@ -2029,14 +2511,40 @@ int main(int argc, char** argv) {
             if (!saveSnapshot(opt.statePath, opt.cfg, seed, dev.globalTick,
                               dev.tokenCount, snapHost, err)) {
                 std::cerr << "vector_mind_gpu: " << err << "\n";
-                return 1;
+                std::exit(1);
             }
         }
         if (!opt.quiet) {
             Summary s = computeSummary(dev);
             printSummary(s, token, tokenNo);
         }
+        pollWebui();
+    };
+    if (opt.webui) {
+        std::string line;
+        bool eof = false;
+        while (!eof) {
+            pollWebui();
+            if (gpuReadLineNonBlocking(line)) {
+                std::istringstream iss(line);
+                std::string tok;
+                while (iss >> tok) feed(tok);
+            } else {
+                pollfd pfd{0, POLLIN, 0};
+                if (::poll(&pfd, 1, 20) > 0 && (pfd.revents & POLLHUP)) eof = true;
+                else ::poll(nullptr, 0, 20);
+            }
+        }
+        if (!opt.webuiExitOnEof) {
+            for (;;) {
+                pollWebui();
+                ::poll(nullptr, 0, 50);
+            }
+        }
+    } else {
+        while (std::cin >> token) feed(token);
     }
+    if (!opt.dumpInnerPath.empty() && opt.dumpAtTick < 0) writeGpuDump(dev, opt);
     if (opt.idleTicks > 0) {
         for (int t = 0; t < opt.idleTicks; ++t) tickDev(dev);
         CUDA_CHECK(cudaDeviceSynchronize());
