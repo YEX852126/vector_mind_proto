@@ -1,0 +1,26 @@
+# Build artifacts
+build/
+cmake-build-*/
+
+# Data / corpora (not redistributable, never committed)
+data/
+
+# Runtime state snapshots and temporary files
+*.state
+*.bin
+*.run
+*.tmp
+*.bak*
+*.log
+*.swp
+*~
+
+# Editor / IDE
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+
+# Python
+__pycache__/
+*.pyc
