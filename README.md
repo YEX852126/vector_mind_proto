@@ -109,7 +109,7 @@ printf 'a b c\n' | ./build/vector_mind --webui --webui-port 8765 --quiet
 - `--webui-every N`：每 N tick 采样一次，默认 1；环形缓冲最近 512 个样本（约 1MB 内存），不落盘。
 - `--webui-exit-on-eof`：stdin EOF 后退出；默认 EOF 后继续提供服务，Ctrl-C 结束。
 - 路由：`GET /`（内嵌页面，无 CDN）；`GET /api/state?since=N`（tick、inner_act_sum、energy、entry_act、top_inner 20、top_out 8、emo 8 方向、need、e_ma、hist 16 桶）；`GET /api/meta`；`GET /api/unit?id=N`（只读实时 v/base/act）；`POST /api/pause` / `POST /api/resume`（仅暂停/继续 tick 推进，不改动力学）。
-- 页面：实时数字 + inner_act/energy/need/e_ma 折线 + top-20 条形 + emo 读数 + 输入 unit id 看 32 维向量。
+- 页面（`src/webui_page.h` 内联，暗色、无 CDN、窄屏自适应）：顶部状态条（tick/token/inner_act/energy/need/e_ma/连接状态/暂停-继续按钮）；左栏折线 canvas（inner_act/energy/need/e_ma，带 y 轴刻度与图例，hover 显示数值）+ emo 8 方向正负双向条形 + 最近输入列表；右栏 top-20 inner 条形（点击切换单位）+ out top-8 条形 + hist 16 桶小柱状 + 单位 32 维向量（v 与 base 双色条形，可输入任意 id）。
 - 安全：只绑 127.0.0.1；请求行上限 4KB；极简 GET/POST 解析；未知路径 404。
 
 ## 已知限制

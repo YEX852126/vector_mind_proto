@@ -38,6 +38,7 @@
 #include <sys/socket.h>
 #include <utility>
 #include <vector>
+#include "webui_page.h"
 
 namespace {
 
@@ -715,56 +716,7 @@ struct WebUI {
         sendAll(fd, httpResponse(404, "text/plain", "not found\n"));
     }
 
-    static std::string webuiHtml() {
-        return R"HTML(<!doctype html><html><head><meta charset="utf-8"><title>vector_mind</title>
-<style>body{font-family:monospace;background:#111;color:#ddd;margin:16px}
-canvas{background:#1a1a1a;border:1px solid #333}h3{margin:12px 0 4px}
-#topbars div{height:10px;background:#4af;margin:1px 0}</style></head><body>
-<h2>vector_mind live</h2>
-<div id="meta"></div>
-<canvas id="chart" width="900" height="160"></canvas>
-<h3>top-20 inner units</h3><div id="topbars"></div>
-<h3>emo</h3><div id="emo"></div>
-<h3>unit vector</h3>
-<input id="uid" value="0" size="6"> <button onclick="loadUnit()">look</button>
-<div id="unit"></div>
-<script>
-let lastTick=0, buf=[];
-async function tick(){
-  try{
-    const r=await fetch('/api/state?since='+lastTick); const a=await r.json();
-    for(const x of a){ buf.push(x); if(x.tick>lastTick) lastTick=x.tick; }
-    if(buf.length>600) buf=buf.slice(-600);
-    draw();
-  }catch(e){}
-}
-function draw(){
-  const c=document.getElementById('chart'), g=c.getContext('2d');
-  g.clearRect(0,0,c.width,c.height);
-  const keys=['inner_act_sum','energy','need','e_ma'];
-  const colors=['#4af','#fa4','#f4a','#4f4'];
-  let max=1e-9; for(const b of buf) for(const k of keys) max=Math.max(max,b[k]||0);
-  keys.forEach((k,i)=>{ g.strokeStyle=colors[i]; g.beginPath();
-    buf.forEach((b,j)=>{ const x=j*900/Math.max(1,buf.length-1), y=160-(b[k]||0)/max*150;
-      if(j) g.lineTo(x,y); else g.moveTo(x,y); }); g.stroke(); });
-  if(buf.length){
-    const b=buf[buf.length-1];
-    document.getElementById('meta').textContent='tick '+b.tick+' inner_act '+b.inner_act_sum.toFixed(3)+' energy '+b.energy.toFixed(3)+' need '+(b.need||0).toFixed(4)+' e_ma '+(b.e_ma||0).toFixed(5);
-    const tb=document.getElementById('topbars'); tb.innerHTML='';
-    for(const u of (b.top_inner||[])){ const d=document.createElement('div');
-      d.style.width=(u.act*400)+'px'; d.style.height='10px'; d.style.background='#4af'; d.style.margin='1px 0';
-      d.title=u.idx+':'+u.act.toFixed(4); d.textContent=' '+u.idx+' '+u.act.toFixed(4); tb.appendChild(d); }
-    const em=document.getElementById('emo'); em.textContent=(b.emo||[]).map(x=>x.name+':'+x.proj.toFixed(3)).join('  ');
-  }
-}
-async function loadUnit(){
-  const id=document.getElementById('uid').value;
-  const r=await fetch('/api/unit?id='+id); const u=await r.json();
-  document.getElementById('unit').textContent='act '+u.act.toFixed(4)+' v=['+u.v.slice(0,8).map(x=>x.toFixed(3)).join(',')+'...]';
-}
-setInterval(tick,500); tick();
-</script></body></html>)HTML";
-    }
+    static std::string webuiHtml() { return std::string(kWebuiPageHtml); }
 };
 
 }  // namespace
