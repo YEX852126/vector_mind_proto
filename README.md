@@ -80,7 +80,7 @@ printf 'c d\n' | ./build/vector_mind --state /tmp/vm.state --debug
 - `--fatigue-gain F`：疲劳收紧增益，默认 10.0（范围 [0,100]）；fold = min(2, 1+gain*e_ma) 作用于 out 的 threshold 与软饱和分母 kSoftSat。默认 10 是为了在 entry 能量 EMA 稳态仅约 0.01 的量级下产生可观测抑制，又不会把 out 压到全 0。
 - `--need-rise F`：安静（x_t≈0）时需求 d 向 1 的上升速率，默认 0.002；空跑 200/800 tick 后 d≈0.33/0.80。
 - `--need-decay F`：有输入时 d 按输入强度下降的速率，默认 0.05：d *= (1 - needDecay * min(1, x_t/needXRef))。
-- `--need-gain F`：需求增益，默认 0.5；入口注入量 ×(1+needGain*d)，out 阈值 ×max(0.25, 1-0.5*needGain*d)；设 0 关闭需求信号（与无需求层输出逐字节一致）。
+- `--need-gain F`：需求增益，默认 0.5；need 只放大入口注入量 ×(1+needGain*d)（受 kEntryMaxAct 截断），不影响 out 阈值；设 0 关闭需求信号（与无需求层输出逐字节一致）。
 - `--need-xref F`：输入强度参考值，默认 0.05。
 - `--idle-ticks N`：输入结束后空跑 N tick 再打印一行 (idle) 摘要，默认 0（用于测疲劳恢复）。
 - 情绪读数 proj_e = Σ dir_e[i]*outAct[i]（保留负值），按 |proj| 降序显示 top-2；疲劳 e_ma 是外部输入能量（entry 平均激活）的 EMA，v4 快照存的是该语义下的 e_ma 与 need d；`--emotion-drift` 预留、未实现（方向静态）。

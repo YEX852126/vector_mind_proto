@@ -68,7 +68,7 @@ struct Config {
     // Need / deprivation signal.
     float needRise = 0.002f;   // per idle tick, d += needRise * (1 - d)
     float needDecay = 0.05f;   // per input tick, d *= (1 - needDecay * min(1, x_t / xRef))
-    float needGain = 0.5f;     // d modulates entry injection and out threshold
+    float needGain = 0.5f;     // d modulates entry injection only
     float needXRef = 0.05f;    // input energy reference for satisfaction speed
     int groupSize() const { return innerCount / groupCount; }
     int outGroupCount() const { return outCount >= 8 ? 8 : outCount; }
@@ -1622,9 +1622,7 @@ void tick(State& s) {
         // Fatigue: fold in [1, 2] tightens threshold and soft-saturation k.
         const float fold = (cfg.emotionZone > 0) ?
             std::min(2.0f, 1.0f + cfg.fatigueGain * static_cast<float>(s.eMa)) : 1.0f;
-        const float needThr = (cfg.needGain > 0.0f)
-            ? std::max(0.25f, 1.0f - 0.5f * cfg.needGain * static_cast<float>(s.need)) : 1.0f;
-        const float outThreshold = kThreshold * fold * needThr;
+        const float outThreshold = kThreshold * fold;
         const float outSoftSat = kSoftSat * fold;
         for (int o = 0; o < outCount; ++o) {
             float a = ocand[static_cast<std::size_t>(o)] - outThreshold -

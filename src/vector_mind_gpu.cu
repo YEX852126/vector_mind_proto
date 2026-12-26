@@ -1248,7 +1248,7 @@ __global__ void k_outInput(int OC, int fanout, float rscale,
 }
 
 __global__ void k_outActivate(int OC, int groupSize, const float* decay, const float* act,
-                              const float* inp, float* score, float* oldAct, float fold, float needThr) {
+                              const float* inp, float* score, float* oldAct, float fold) {
     const int g = blockIdx.x;
     const int base = g * groupSize;
     __shared__ float smax[256];
@@ -1268,8 +1268,8 @@ __global__ void k_outActivate(int OC, int groupSize, const float* decay, const f
     for (int j = threadIdx.x; j < groupSize; j += blockDim.x) {
         const int i = base + j;
         const float c = decay[i] * act[i] + kGain * inp[i];
-        float a = c - kThreshold * needThr - kLateral * gmax;
-        a = a / fold - kThreshold * needThr;
+        float a = c - kThreshold - kLateral * gmax;
+        a = a / fold - kThreshold;
         if (a < 0.0f) a = 0.0f;
         score[i] = a / (kSoftSat * fold + a);
         oldAct[i] = act[i];
@@ -1637,18 +1637,12 @@ void tickDev(Dev& d) {
         d.outConvTo, d.outConvW, d.outConvSim, d.innerAct, d.outInp);
     double hEma = 0.0;
     float fold = 1.0f;
-    float needThr = 1.0f;
     if (cfg.emotionZone > 0) {
         CUDA_CHECK(cudaMemcpy(&hEma, d.eMaDevice, sizeof(double), cudaMemcpyDeviceToHost));
         fold = std::min(2.0f, 1.0f + cfg.fatigueGain * static_cast<float>(hEma));
     }
-    if (cfg.needGain > 0.0f) {
-        double hNeed = 0.0;
-        CUDA_CHECK(cudaMemcpy(&hNeed, d.needDevice, sizeof(double), cudaMemcpyDeviceToHost));
-        needThr = std::max(0.25f, 1.0f - 0.5f * cfg.needGain * static_cast<float>(hNeed));
-    }
     k_outActivate<<<cfg.outGroupCount(), blk>>>(d.OC, cfg.outGroupSize(),
-        d.outDecay, d.outAct, d.outInp, d.outScore, d.outOldAct, fold, needThr);
+        d.outDecay, d.outAct, d.outInp, d.outScore, d.outOldAct, fold);
     CUDA_CHECK(cub::DeviceRadixSort::SortPairsDescending(d.sortTemp, d.sortTempBytes,
                                                          d.outScore, d.outSortedScore,
                                                          d.outIdxSrc, d.outSortedIdx, d.OC));
